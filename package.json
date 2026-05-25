@@ -28,6 +28,8 @@
     "react-native-fast-tflite": "^3.0.1",
     "react-native-gesture-handler": "~2.31.1",
     "react-native-mmkv": "^4.3.1",
+    "react-native-nitro-image": "^0.14.0",
+    "react-native-nitro-modules": "^0.35.7",
     "react-native-reanimated": "4.3.1",
     "react-native-safe-area-context": "~5.7.0",
     "react-native-screens": "4.25.2",
@@ -47,8 +49,9 @@
   "scripts": {
     "start": "expo start",
     "reset-project": "node ./scripts/reset-project.js",
-    "android": "expo run:android",
-    "ios": "expo run:ios",
+    "download-model": "node scripts/download-model.js",
+    "android": "npm run download-model && expo run:android",
+    "ios": "npm run download-model && expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint"
   },

@@ -22,6 +22,8 @@ import {
   Inter_700Bold,
 } from '@expo-google-fonts/inter';
 import { colors } from '@/theme/colors';
+import { initDatabase } from '@/services/database';
+import { startSyncService, stopSyncService } from '@/services/syncService';
 
 // Prevent splash screen from auto-hiding until fonts are loaded
 SplashScreen.preventAutoHideAsync();
@@ -34,6 +36,14 @@ export default function RootLayout() {
     Inter_600SemiBold,
     Inter_700Bold,
   });
+
+  // Initialise SQLite database and sync service once at app startup
+  useEffect(() => {
+    initDatabase()
+      .then(() => startSyncService())
+      .catch((err) => console.error('[App] Startup error:', err));
+    return () => stopSyncService();
+  }, []);
 
   // Hide splash once fonts are ready (or failed – use system fallback)
   useEffect(() => {

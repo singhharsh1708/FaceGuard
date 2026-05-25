@@ -1,11 +1,6 @@
 /**
- * FaceGuard Sync Service
- *
- * Monitors network connectivity and processes the offline sync queue
- * when the device comes back online. Uses exponential back-off for
- * retries and automatically purges stale synced records.
- *
- * Cloud API calls are mocked with console.log for the prototype.
+ * Monitors network connectivity and processes the offline sync queue when online.
+ * Uses exponential back-off for retries and purges stale synced records on demand.
  */
 
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
@@ -19,71 +14,64 @@ import {
 import { useAppStore } from '../store/appStore';
 import type { SyncQueueItem, SyncStats } from '../types';
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+const MAX_RETRIES         = 5;
+const BASE_BACKOFF_MS     = 1_000;
+const MIN_SYNC_INTERVAL_MS = 10_000;
 
-/** Maximum retries before an item is considered permanently failed. */
-const MAX_RETRIES = 5;
-
-/** Base delay (ms) for exponential back-off: 1 s, 2 s, 4 s, 8 s, 16 s. */
-const BASE_BACKOFF_MS = 1_000;
-
-/** Minimum interval between full sync sweeps (ms). Prevents rapid-fire. */
-const MIN_SYNC_INTERVAL_MS = 10_000; // 10 seconds
-
-// ---------------------------------------------------------------------------
-// Internal state
-// ---------------------------------------------------------------------------
-
-let isSyncing = false;
+let isSyncing             = false;
 let syncTimerId: ReturnType<typeof setInterval> | null = null;
 let unsubscribeNetInfo: (() => void) | null = null;
-let lastSyncAttempt = 0;
-
-// ---------------------------------------------------------------------------
-// Mock cloud API
-// ---------------------------------------------------------------------------
+let lastSyncAttempt       = 0;
 
 /**
- * Simulate pushing a sync-queue item to a remote AWS endpoint.
- * In a production build this would be a real fetch/Amplify call.
+ * Cloud push configuration via environment variables (see .env.example):
+ *   EXPO_PUBLIC_SYNC_API_URL  — POST endpoint for attendance records
+ *   EXPO_PUBLIC_SYNC_API_KEY  — Bearer token for Authorization header
  *
- * The mock has a 10 % random failure rate so we can exercise the
- * retry / back-off logic during development.
+ * Expected contract:
+ *   POST <SYNC_API_URL>
+ *   Content-Type: application/json
+ *   Authorization: Bearer <key>
+ *   Body: { operation, tableName, recordId, data }
+ *   Success: HTTP 2xx
  */
-async function mockCloudPush(item: SyncQueueItem): Promise<void> {
-  // Simulate network latency (200-800 ms)
-  const latency = 200 + Math.random() * 600;
-  await new Promise<void>((resolve) => setTimeout(resolve, latency));
+const SYNC_API_URL = process.env['EXPO_PUBLIC_SYNC_API_URL'] ?? '';
+const SYNC_API_KEY = process.env['EXPO_PUBLIC_SYNC_API_KEY'] ?? '';
 
-  // 10 % chance of failure for testing retries
-  if (Math.random() < 0.1) {
-    throw new Error('[Mock] Simulated API failure');
+async function pushToCloud(item: SyncQueueItem): Promise<void> {
+  if (!SYNC_API_URL) {
+    console.warn('[Sync] EXPO_PUBLIC_SYNC_API_URL not set — skipping cloud push. Add it to .env to enable real sync.');
+    return;
   }
 
-  console.log(
-    `[Sync] ✓ Pushed to cloud — ${item.operation.toUpperCase()} ` +
-      `${item.tableName}/${item.recordId}`,
-  );
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (SYNC_API_KEY) headers['Authorization'] = `Bearer ${SYNC_API_KEY}`;
+
+  const response = await fetch(SYNC_API_URL, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      operation: item.operation,
+      tableName: item.tableName,
+      recordId:  item.recordId,
+      data:      item.data,
+    }),
+  });
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error(`[Sync] HTTP ${response.status} — ${text.slice(0, 120)}`);
+  }
+
+  console.log(`[Sync] ✓ Pushed to cloud — ${item.operation.toUpperCase()} ${item.tableName}/${item.recordId}`);
 }
 
-// ---------------------------------------------------------------------------
-// Core sync logic
-// ---------------------------------------------------------------------------
-
-/**
- * Process all pending items in the sync queue.
- * Each item is attempted individually so that a single failure doesn't
- * block the rest of the queue.
- */
 async function processQueue(): Promise<void> {
   if (isSyncing) {
     console.log('[Sync] Sync already in progress – skipping');
     return;
   }
 
-  // Throttle: don't sync more often than MIN_SYNC_INTERVAL_MS
   const now = Date.now();
   if (now - lastSyncAttempt < MIN_SYNC_INTERVAL_MS) return;
   lastSyncAttempt = now;
@@ -102,43 +90,30 @@ async function processQueue(): Promise<void> {
     console.log(`[Sync] Processing ${items.length} queue items…`);
 
     let successCount = 0;
-    let failCount = 0;
+    let failCount    = 0;
 
     for (const item of items) {
-      // Skip items that have exceeded max retries
       if (item.retryCount >= MAX_RETRIES) {
-        console.warn(
-          `[Sync] Skipping permanently failed item: ${item.id} ` +
-            `(${item.retryCount} retries)`,
-        );
+        console.warn(`[Sync] Skipping permanently failed item: ${item.id} (${item.retryCount} retries)`);
         continue;
       }
 
       try {
-        await mockCloudPush(item);
+        await pushToCloud(item);
         await markSynced(item);
         successCount++;
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : 'Unknown error';
+        const message = error instanceof Error ? error.message : 'Unknown error';
         await retryFailed(item.id, message);
         failCount++;
 
-        // Exponential back-off before trying the next item
         const backoff = BASE_BACKOFF_MS * Math.pow(2, item.retryCount);
-        console.log(
-          `[Sync] Item ${item.id} failed – will back off ${backoff} ms ` +
-            `(attempt ${item.retryCount + 1}/${MAX_RETRIES})`,
-        );
+        console.log(`[Sync] Item ${item.id} failed – will back off ${backoff} ms (attempt ${item.retryCount + 1}/${MAX_RETRIES})`);
         await new Promise<void>((resolve) => setTimeout(resolve, backoff));
       }
     }
 
-    console.log(
-      `[Sync] Sweep complete – ${successCount} synced, ${failCount} failed`,
-    );
-
-    // Update the store's last-sync timestamp
+    console.log(`[Sync] Sweep complete – ${successCount} synced, ${failCount} failed`);
     useAppStore.getState().setLastSyncAt(Date.now());
   } catch (error) {
     console.error('[Sync] Unexpected error during sync sweep:', error);
@@ -148,24 +123,14 @@ async function processQueue(): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Stats
-// ---------------------------------------------------------------------------
-
-/**
- * Pull fresh stats from the database and push them into the Zustand store.
- */
 async function refreshStats(): Promise<void> {
   try {
     const stats: SyncStats = await getSyncStats();
-
-    // Preserve the isOnline flag from the store (it's set via NetInfo)
-    const currentOnline = useAppStore.getState().syncStats.isOnline;
-    const lastSync = useAppStore.getState().syncStats.lastSyncAt;
-
+    const currentOnline    = useAppStore.getState().syncStats.isOnline;
+    const lastSync         = useAppStore.getState().syncStats.lastSyncAt;
     useAppStore.getState().updateSyncStats({
       ...stats,
-      isOnline: currentOnline,
+      isOnline:   currentOnline,
       lastSyncAt: lastSync ?? stats.lastSyncAt,
     });
   } catch (error) {
@@ -173,40 +138,13 @@ async function refreshStats(): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Connectivity monitoring
-// ---------------------------------------------------------------------------
-
-/**
- * Handle connectivity changes from NetInfo.
- * Triggers an immediate sync attempt when the device comes online.
- */
 function handleConnectivityChange(state: NetInfoState): void {
   const isOnline = state.isConnected === true && state.isInternetReachable !== false;
-
   console.log(`[Sync] Connectivity changed – online: ${isOnline}`);
-
-  // Update the store
   useAppStore.getState().updateSyncStats({ isOnline });
-
-  if (isOnline) {
-    // Trigger an immediate sync when we come back online
-    processQueue();
-  }
+  if (isOnline) processQueue();
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/**
- * Start the sync service:
- *  1. Subscribe to NetInfo connectivity events.
- *  2. Kick off an initial sync attempt.
- *  3. Optionally start a recurring interval timer.
- *
- * Safe to call multiple times – subsequent calls are no-ops.
- */
 export function startSyncService(): void {
   if (unsubscribeNetInfo) {
     console.log('[Sync] Service already running');
@@ -214,57 +152,31 @@ export function startSyncService(): void {
   }
 
   console.log('[Sync] Starting sync service…');
-
-  // 1. Subscribe to connectivity changes
   unsubscribeNetInfo = NetInfo.addEventListener(handleConnectivityChange);
+  NetInfo.fetch().then(handleConnectivityChange);
 
-  // 2. Check current connectivity & run initial sync
-  NetInfo.fetch().then((state) => {
-    handleConnectivityChange(state);
-  });
-
-  // 3. Start periodic sync if autoSync is enabled
   const { settings } = useAppStore.getState();
-  if (settings.autoSync) {
-    startPeriodicSync(settings.syncInterval);
-  }
+  if (settings.autoSync) startPeriodicSync(settings.syncInterval);
 }
 
-/**
- * Stop the sync service and clean up resources.
- */
 export function stopSyncService(): void {
   console.log('[Sync] Stopping sync service…');
-
   if (unsubscribeNetInfo) {
     unsubscribeNetInfo();
     unsubscribeNetInfo = null;
   }
-
   stopPeriodicSync();
 }
 
-/**
- * Start a recurring sync interval.
- * @param intervalMinutes – How often to sweep the queue (minutes).
- */
 export function startPeriodicSync(intervalMinutes: number): void {
-  stopPeriodicSync(); // clear any existing timer
-
+  stopPeriodicSync();
   const intervalMs = intervalMinutes * 60 * 1000;
   console.log(`[Sync] Periodic sync enabled every ${intervalMinutes} min`);
-
   syncTimerId = setInterval(() => {
-    const { isOnline } = useAppStore.getState().syncStats;
-    if (isOnline) {
-      processQueue();
-    }
+    if (useAppStore.getState().syncStats.isOnline) processQueue();
   }, intervalMs);
 }
 
-/**
- * Stop the recurring sync interval.
- */
 export function stopPeriodicSync(): void {
   if (syncTimerId) {
     clearInterval(syncTimerId);
@@ -273,40 +185,24 @@ export function stopPeriodicSync(): void {
   }
 }
 
-/**
- * Manually trigger a sync sweep (e.g. from a "Sync Now" button).
- * Returns immediately if already syncing or offline.
- */
 export async function syncNow(): Promise<void> {
-  const { isOnline } = useAppStore.getState().syncStats;
-
-  if (!isOnline) {
+  if (!useAppStore.getState().syncStats.isOnline) {
     console.log('[Sync] Cannot sync – device is offline');
     return;
   }
-
-  // Reset the throttle so manual sync always fires
+  // Reset throttle so a manual sync always fires immediately.
   lastSyncAttempt = 0;
   await processQueue();
 }
 
-/**
- * Purge synced attendance records older than the configured retention window.
- * Should be called periodically (e.g. once per day).
- */
 export async function purgeStaleData(): Promise<number> {
   const { retentionDays } = useAppStore.getState().settings;
-  console.log(
-    `[Sync] Purging synced records older than ${retentionDays} days…`,
-  );
+  console.log(`[Sync] Purging synced records older than ${retentionDays} days…`);
   const deleted = await purgeOldRecords(retentionDays);
   await refreshStats();
   return deleted;
 }
 
-/**
- * Get the current sync statistics (shorthand for reading the store).
- */
 export function getSyncStatus(): SyncStats {
   return useAppStore.getState().syncStats;
 }
